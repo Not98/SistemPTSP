@@ -1,0 +1,18 @@
+{
+  "name": "SAS PTSP Sekolah",
+  "short_name": "PTSP Sekolah",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "scope": "/",
+  "description": "Pelayanan Terpadu Satu Pintu - Sekolah Digital Service",
+  "background_color": "#f6f7ef",
+  "theme_color": "#1f4d3f",
+  "icons": [
+    {
+      "src": "/ptsp/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

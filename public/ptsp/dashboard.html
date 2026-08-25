@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard PTSP</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #f4f7f4;
+      --card: #ffffff;
+      --ink: #152a25;
+      --muted: #62756f;
+      --brand: #1f4d3f;
+      --warn: #cf6f2f;
+      --line: #d9e3de;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Trebuchet MS', 'Segoe UI', sans-serif;
+      background: linear-gradient(180deg, #e8f0ea, var(--bg));
+      color: var(--ink);
+      min-height: 100vh;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 16px; }
+    .head {
+      background: linear-gradient(135deg, var(--brand), #2f7a62);
+      color: #fff;
+      border-radius: 16px;
+      padding: 18px;
+      box-shadow: 0 8px 22px rgba(0,0,0,.16);
+    }
+    .row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 12px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px;
+    }
+    .metric { font-size: 26px; font-weight: 800; margin-top: 4px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .layout { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; margin-top: 12px; }
+    .feed { max-height: 420px; overflow: auto; }
+    .item { border-bottom: 1px dashed var(--line); padding: 8px 0; }
+    input {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px;
+      margin-top: 8px;
+    }
+    .btn {
+      margin-top: 8px;
+      background: var(--brand);
+      color: #fff;
+      border: 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      font-weight: 700;
+    }
+    @media (max-width: 920px) {
+      .row { grid-template-columns: 1fr 1fr; }
+      .layout { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="head">
+      <h1 style="margin:0">Dashboard PTSP Sekolah</h1>
+      <p style="margin:6px 0 0;opacity:.9">Statistik layanan, grafik bulanan, dan notifikasi realtime.</p>
+    </section>
+
+    <section class="card" style="margin-top:12px;">
+      <strong>Token JWT</strong>
+      <p class="muted" style="margin:6px 0">Login dari endpoint auth lalu tempel token JWT untuk membuka dashboard.</p>
+      <input id="token" placeholder="Bearer JWT token">
+      <button id="load" class="btn">Muat Dashboard</button>
+      <div id="status" class="muted" style="margin-top:8px;">Menunggu token...</div>
+    </section>
+
+    <section class="row">
+      <div class="card"><div class="muted">Total Pengajuan</div><div id="mTotal" class="metric">0</div></div>
+      <div class="card"><div class="muted">Open</div><div id="mOpen" class="metric">0</div></div>
+      <div class="card"><div class="muted">Disetujui</div><div id="mDone" class="metric">0</div></div>
+      <div class="card"><div class="muted">SLA Terlambat</div><div id="mLate" class="metric" style="color:var(--warn)">0</div></div>
+    </section>
+
+    <section class="layout">
+      <article class="card">
+        <h3 style="margin-top:0">Grafik Bulanan</h3>
+        <canvas id="chart" height="120"></canvas>
+      </article>
+      <article class="card feed">
+        <h3 style="margin-top:0">Aktivitas Realtime</h3>
+        <div id="notif" class="muted" style="margin-bottom:10px;">Unread notifikasi: 0</div>
+        <div id="feed"></div>
+      </article>
+    </section>
+  </div>
+
+  <script>
+    let token = '';
+    let chart = null;
+    let poller = null;
+
+    function authHeaders() {
+      return {
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'application/json'
+      };
+    }
+
+    async function loadSummary() {
+      const res = await fetch('/api/v1/dashboard/summary', { headers: authHeaders() });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || 'Gagal memuat summary');
+      }
+
+      document.getElementById('mTotal').textContent = data.total_submissions;
+      document.getElementById('mOpen').textContent = data.open_submissions;
+      document.getElementById('mDone').textContent = data.approved_submissions;
+      document.getElementById('mLate').textContent = data.sla_late;
+
+      const labels = data.monthly_chart.map((i) => i.bulan);
+      const values = data.monthly_chart.map((i) => i.total);
+
+      if (chart) {
+        chart.destroy();
+      }
+
+      chart = new Chart(document.getElementById('chart'), {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [{
+            label: 'Jumlah Layanan',
+            data: values,
+            tension: 0.3,
+            borderWidth: 3,
+            borderColor: '#1f4d3f',
+            backgroundColor: 'rgba(31,77,63,.12)',
+            fill: true,
+            pointRadius: 4,
+          }]
+        },
+      });
+    }
+
+    async function loadRealtime() {
+      const res = await fetch('/api/v1/dashboard/realtime', { headers: authHeaders() });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || 'Gagal polling realtime');
+      }
+
+      document.getElementById('notif').textContent = 'Unread notifikasi: ' + data.unread_notifications + ' | update: ' + data.timestamp;
+      const feed = document.getElementById('feed');
+      feed.innerHTML = '';
+      data.recent_activities.forEach((a) => {
+        const item = document.createElement('div');
+        item.className = 'item';
+        item.innerHTML = '<strong>' + a.module + '.' + a.action + '</strong><div class="muted">' + (a.description || '-') + ' | ' + a.created_at + '</div>';
+        feed.appendChild(item);
+      });
+    }
+
+    async function bootstrap() {
+      document.getElementById('status').textContent = 'Memuat data dashboard...';
+      await loadSummary();
+      await loadRealtime();
+      document.getElementById('status').textContent = 'Dashboard aktif';
+
+      if (poller) {
+        clearInterval(poller);
+      }
+      poller = setInterval(async () => {
+        try {
+          await loadRealtime();
+        } catch (e) {
+          document.getElementById('status').textContent = e.message;
+        }
+      }, 10000);
+    }
+
+    document.getElementById('load').addEventListener('click', async () => {
+      token = document.getElementById('token').value.trim();
+      if (!token) {
+        document.getElementById('status').textContent = 'Token wajib diisi';
+        return;
+      }
+      try {
+        await bootstrap();
+      } catch (e) {
+        document.getElementById('status').textContent = e.message;
+      }
+    });
+  </script>
+</body>
+</html>

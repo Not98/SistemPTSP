@@ -1,0 +1,603 @@
+<?php
+
+namespace App\Libraries;
+
+use PhpOffice\PhpWord\IOFactory;
+use PhpOffice\PhpWord\Settings;
+use PhpOffice\PhpWord\Shared\ZipArchive as PhpWordZipArchive;
+use PhpOffice\PhpWord\TemplateProcessor;
+use RuntimeException;
+
+class DocxTemplateService
+{
+    public function parseToPdf(string $absolutePath, array $templateData, string $outputPdfPath): bool
+    {
+        if (! is_file($absolutePath)) {
+            throw new RuntimeException('File template .docx tidak ditemukan');
+        }
+
+        if (! class_exists(TemplateProcessor::class)) {
+            throw new RuntimeException('Library PHPWord belum terpasang');
+        }
+
+        $this->configureZipBackend();
+
+        $outputDir = dirname($outputPdfPath);
+        if (! is_dir($outputDir) && ! @mkdir($outputDir, 0775, true) && ! is_dir($outputDir)) {
+            throw new RuntimeException('Gagal menyiapkan direktori output PDF');
+        }
+
+        $normalizedDocx = null;
+        $renderedDocx   = null;
+
+        try {
+            $normalizedDocx = $this->createNormalizedDocxCopy($absolutePath);
+            $renderedDocx   = $this->renderDocxWithTemplateProcessor($normalizedDocx, $templateData);
+
+            return $this->convertDocxToPdfViaWord($renderedDocx, $outputPdfPath);
+        } finally {
+            if (is_string($normalizedDocx) && is_file($normalizedDocx)) {
+                @unlink($normalizedDocx);
+            }
+            if (is_string($renderedDocx) && is_file($renderedDocx)) {
+                @unlink($renderedDocx);
+            }
+        }
+    }
+
+    public function parseToHtml(string $absolutePath, array $templateData = []): string
+    {
+        if (! is_file($absolutePath)) {
+            throw new RuntimeException('File template .docx tidak ditemukan');
+        }
+
+        if (! class_exists(IOFactory::class) || ! class_exists(TemplateProcessor::class)) {
+            throw new RuntimeException('Library PHPWord belum terpasang');
+        }
+
+        $this->configureZipBackend();
+
+        $normalizedDocx = null;
+        $renderedDocx   = null;
+        try {
+            $normalizedDocx = $this->createNormalizedDocxCopy($absolutePath);
+            $renderedDocx   = $this->renderDocxWithTemplateProcessor($normalizedDocx, $templateData);
+
+            $html = $this->convertDocxToHtml($renderedDocx);
+            $html = $this->extractBodyHtml($html);
+
+            return $this->applyPlaceholders($html, $templateData);
+        } finally {
+            if (is_string($normalizedDocx) && is_file($normalizedDocx)) {
+                @unlink($normalizedDocx);
+            }
+            if (is_string($renderedDocx) && is_file($renderedDocx)) {
+                @unlink($renderedDocx);
+            }
+        }
+    }
+
+    private function configureZipBackend(): void
+    {
+        if (! class_exists(\ZipArchive::class)) {
+            Settings::setZipClass(Settings::PCLZIP);
+        }
+    }
+
+    /**
+     * Create a normalized copy of the DOCX where all {{placeholder}} markers
+     * are guaranteed to live in a single XML run (not split across multiple runs
+     * by proofErr, rsid attributes, etc. that Microsoft Word injects).
+     *
+     * Strategy: read the ZIP, normalize each word/*.xml file in-memory,
+     * then write a brand-new DOCX ZIP so changes are persisted reliably.
+     */
+    private function createNormalizedDocxCopy(string $absolutePath): string
+    {
+        // Open the source zip to list all entries
+        $srcZip = new PhpWordZipArchive();
+        if ($srcZip->open($absolutePath) !== true) {
+            throw new RuntimeException('Gagal membuka template DOCX untuk normalisasi');
+        }
+
+        // Collect every entry: name => content
+        $entries = [];
+        for ($i = 0; $i < $srcZip->numFiles; $i++) {
+            $name = (string) $srcZip->getNameIndex($i);
+            $data = $srcZip->getFromName($name);
+            if ($data === false) {
+                $data = '';
+            }
+            $entries[$name] = $data;
+        }
+        $srcZip->close();
+
+        // Normalize XML files that live in word/
+        foreach ($entries as $name => &$content) {
+            if (str_starts_with($name, 'word/') && str_ends_with($name, '.xml') && $content !== '') {
+                $content = $this->normalizeDocxXml($content);
+            }
+        }
+        unset($content);
+
+        // Write a new DOCX (ZIP) with the normalized content
+        $tmpPath     = tempnam(sys_get_temp_dir(), 'ptsp_norm_');
+        if ($tmpPath === false) {
+            throw new RuntimeException('Gagal membuat file sementara normalisasi');
+        }
+        $normalizedPath = $tmpPath . '.docx';
+        @unlink($tmpPath);
+
+        // Build new zip from scratch using PclZip (always available via PhpWord)
+        $pclzip = new \PclZip($normalizedPath);
+        $tempFiles = [];
+
+        foreach ($entries as $name => $content) {
+            // Write each entry to a temp file, then add to zip under the correct path
+            $entryTmp = tempnam(sys_get_temp_dir(), 'ptsp_entry_');
+            if ($entryTmp === false) {
+                // cleanup
+                foreach ($tempFiles as $f) {
+                    @unlink($f);
+                }
+                @unlink($normalizedPath);
+                throw new RuntimeException('Gagal membuat file sementara entry ZIP');
+            }
+            file_put_contents($entryTmp, $content);
+            $tempFiles[$name] = $entryTmp;
+        }
+
+        // Add all files to the new zip
+        foreach ($tempFiles as $zipName => $filePath) {
+            $result = $pclzip->add($filePath, PCLZIP_OPT_REMOVE_ALL_PATH, PCLZIP_OPT_ADD_PATH, dirname($zipName) === '.' ? '' : dirname($zipName));
+            // Rename inside zip to match original path
+            // PclZip stores as basename, so we need the full path approach
+        }
+
+        // PclZip approach with full path preservation:
+        // Clean up temp files from first attempt
+        foreach ($tempFiles as $f) {
+            @unlink($f);
+        }
+        @unlink($normalizedPath);
+
+        // Use a different approach: copy original, then replace word/*.xml in it
+        if (! @copy($absolutePath, $normalizedPath)) {
+            throw new RuntimeException('Gagal menyalin template DOCX');
+        }
+
+        // Now patch the normalized XML files back into the copy
+        // We use the raw zip class to overwrite specific entries
+        $dstZip = new PhpWordZipArchive();
+        if ($dstZip->open($normalizedPath) !== true) {
+            @unlink($normalizedPath);
+            throw new RuntimeException('Gagal membuka salinan DOCX untuk normalisasi');
+        }
+
+        foreach ($entries as $name => $content) {
+            if (str_starts_with($name, 'word/') && str_ends_with($name, '.xml') && $content !== '') {
+                $dstZip->addFromString($name, $content);
+            }
+        }
+
+        $dstZip->close();
+
+        return $normalizedPath;
+    }
+
+    /**
+     * Normalize DOCX XML content to merge split {{placeholder}} runs.
+     *
+     * Microsoft Word splits {{nama}} into:
+     *   <w:r><w:t>{{</w:t></w:r><w:proofErr/><w:r><w:t>nama</w:t></w:r><w:proofErr/><w:r><w:t>}}</w:t></w:r>
+     *
+     * We remove interfering tags, then merge adjacent runs that together form
+     * a complete {{placeholder}} marker.
+     */
+    private function normalizeDocxXml(string $xml): string
+    {
+        // Remove spell/grammar check markers
+        $xml = (string) preg_replace('/<w:proofErr\b[^>]*\/?>/i', '', $xml);
+
+        // Remove bookmark markers
+        $xml = (string) preg_replace('/<w:bookmarkStart\b[^>]*\/?>/i', '', $xml);
+        $xml = (string) preg_replace('/<w:bookmarkEnd\b[^>]*\/?>/i', '', $xml);
+
+        // Remove rsid tracking attributes (causes run fragmentation)
+        $xml = (string) preg_replace('/\s+w:rsid\w*="[^"]*"/i', '', $xml);
+
+        // Remove lastRenderedPageBreak
+        $xml = (string) preg_replace('/<w:lastRenderedPageBreak\s*\/?>/i', '', $xml);
+
+        // Merge adjacent runs that split placeholders
+        $xml = $this->mergeRunsAroundPlaceholders($xml);
+
+        return $xml;
+    }
+
+    /**
+     * Merge adjacent <w:r> runs whose combined text forms a complete {{placeholder}}.
+     *
+     * After cleaning interfering tags, runs like:
+     *   <w:r><w:rPr>...</w:rPr><w:t>{{</w:t></w:r><w:r><w:rPr>...</w:rPr><w:t>nama</w:t></w:r><w:r><w:rPr>...</w:rPr><w:t>}}</w:t></w:r>
+     * become a single run:
+     *   <w:r><w:rPr>...</w:rPr><w:t xml:space="preserve">{{nama}}</w:t></w:r>
+     */
+    private function mergeRunsAroundPlaceholders(string $xml): string
+    {
+        // Match all <w:r ...>...</w:r> blocks
+        if (! preg_match_all('/<w:r\b[^>]*>(?:(?!<w:r\b).)*?<\/w:r>/s', $xml, $matches, 256)) {
+            return $xml;
+        }
+
+        $runs     = $matches[0]; // indexed array of matched run strings
+        $runCount = count($runs);
+        if ($runCount < 2) {
+            return $xml;
+        }
+
+        // Helper: extract concatenated text from <w:t> in a run
+        $getText = static function (string $r): string {
+            if (preg_match_all('/<w:t\b[^>]*>(.*?)<\/w:t>/s', $r, $m)) {
+                return implode('', $m[1]);
+            }
+            return '';
+        };
+
+        // Helper: extract <w:rPr>...</w:rPr> from a run
+        $getProps = static function (string $r): string {
+            if (preg_match('/<w:rPr\b[^>]*>.*?<\/w:rPr>/s', $r, $m)) {
+                return $m[0];
+            }
+            return '';
+        };
+
+        // Build offset map by scanning xml for each run occurrence
+        // Since preg_match_all without PREG_OFFSET_MATCH returned matches in order,
+        // we can find positions by searching sequentially
+        $offsets  = [];
+        $searchPos = 0;
+        foreach ($runs as $run) {
+            $pos = strpos($xml, $run, $searchPos);
+            if ($pos === false) {
+                // Can't locate - abort merge for safety
+                return $xml;
+            }
+            $offsets[]  = $pos;
+            $searchPos  = $pos + strlen($run);
+        }
+
+        // Find merge groups
+        $mergeGroups = [];
+        $i = 0;
+
+        while ($i < $runCount) {
+            $text = $getText($runs[$i]);
+
+            // Skip runs that don't contain { or }
+            if (! str_contains($text, '{') && ! str_contains($text, '}')) {
+                $i++;
+                continue;
+            }
+
+            // Skip if already complete
+            if ($this->hasCompletePlaceholders($text)) {
+                $i++;
+                continue;
+            }
+
+            // Accumulate adjacent runs until placeholder is complete
+            $groupStart   = $i;
+            $combined     = $text;
+            $j            = $i + 1;
+
+            while ($j < $runCount && ! $this->hasCompletePlaceholders($combined)) {
+                $combined .= $getText($runs[$j]);
+                $j++;
+                if ($j - $groupStart > 15) {
+                    break; // Safety limit
+                }
+            }
+
+            if ($j > $groupStart + 1 && $this->hasCompletePlaceholders($combined)) {
+                $mergeGroups[] = [$groupStart, $j - 1, $combined];
+            }
+
+            $i = max($j, $i + 1);
+        }
+
+        if (empty($mergeGroups)) {
+            return $xml;
+        }
+
+        // Apply in reverse order to preserve earlier offsets
+        foreach (array_reverse($mergeGroups) as [$si, $ei, $mergedText]) {
+            $rProps  = $getProps($runs[$si]);
+            $newRun  = '<w:r>' . $rProps . '<w:t xml:space="preserve">' . $mergedText . '</w:t></w:r>';
+
+            $start   = $offsets[$si];
+            $end     = $offsets[$ei] + strlen($runs[$ei]);
+
+            $xml = substr($xml, 0, $start) . $newRun . substr($xml, $end);
+        }
+
+        return $xml;
+    }
+
+    /**
+     * Check if text contains complete, balanced {{...}} placeholders.
+     */
+    private function hasCompletePlaceholders(string $text): bool
+    {
+        $opens  = substr_count($text, '{{');
+        $closes = substr_count($text, '}}');
+
+        if ($opens !== $closes || $opens === 0) {
+            return false;
+        }
+
+        if (str_ends_with(rtrim($text), '{')) {
+            return false;
+        }
+
+        return true;
+    }
+
+    private function renderDocxWithTemplateProcessor(string $docxPath, array $templateData): string
+    {
+        $tmpPath = tempnam(sys_get_temp_dir(), 'ptsp_docx_render_');
+        if ($tmpPath === false) {
+            throw new RuntimeException('Gagal menyiapkan file sementara render template DOCX');
+        }
+
+        $renderedPath = $tmpPath . '.docx';
+        @unlink($tmpPath);
+
+        try {
+            $processor = new TemplateProcessor($docxPath);
+            $processor->setMacroChars('{{', '}}');
+
+            foreach ($templateData as $key => $value) {
+                $macro = trim((string) $key);
+                if ($macro === '') {
+                    continue;
+                }
+
+                if (is_scalar($value) || $value === null) {
+                    $processor->setValue($macro, (string) ($value ?? ''));
+                    continue;
+                }
+
+                $processor->setValue($macro, (string) json_encode($value, JSON_UNESCAPED_UNICODE));
+            }
+
+            $processor->saveAs($renderedPath);
+        } catch (\Throwable $e) {
+            if (is_file($renderedPath)) {
+                @unlink($renderedPath);
+            }
+
+            throw new RuntimeException('Gagal memproses placeholder template DOCX: ' . $e->getMessage());
+        }
+
+        return $renderedPath;
+    }
+
+    private function convertDocxToHtml(string $absolutePath): string
+    {
+        try {
+            $phpWord = IOFactory::load($absolutePath, 'Word2007');
+            $writer  = IOFactory::createWriter($phpWord, 'HTML');
+        } catch (\Throwable $e) {
+            throw new RuntimeException('Gagal membaca template .docx: ' . $e->getMessage());
+        }
+
+        $tmpPath = tempnam(sys_get_temp_dir(), 'ptsp_docx_');
+        if ($tmpPath === false) {
+            throw new RuntimeException('Gagal menyiapkan file sementara untuk konversi DOCX');
+        }
+        $htmlPath = $tmpPath . '.html';
+
+        try {
+            $writer->save($htmlPath);
+            $html = file_get_contents($htmlPath);
+        } catch (\Throwable $e) {
+            @unlink($tmpPath);
+            @unlink($htmlPath);
+            throw new RuntimeException('Konversi DOCX ke HTML gagal: ' . $e->getMessage());
+        }
+
+        @unlink($tmpPath);
+        @unlink($htmlPath);
+
+        if (! is_string($html) || trim($html) === '') {
+            throw new RuntimeException('Hasil konversi template DOCX kosong');
+        }
+
+        return $html;
+    }
+
+    private function extractBodyHtml(string $html): string
+    {
+        $styles = '';
+        if (preg_match_all('/<style[^>]*>.*?<\/style>/is', $html, $styleMatches) > 0 && isset($styleMatches[0])) {
+            $styles = implode("\n", $styleMatches[0]);
+        }
+
+        if (preg_match('/<body[^>]*>(.*)<\/body>/isU', $html, $m) === 1) {
+            return $styles !== '' ? ($styles . "\n" . (string) $m[1]) : (string) $m[1];
+        }
+
+        return $html;
+    }
+
+    private function applyPlaceholders(string $html, array $templateData): string
+    {
+        foreach ($templateData as $key => $value) {
+            if (! is_scalar($value) && $value !== null) {
+                continue;
+            }
+
+            $html = str_replace(
+                '{{' . (string) $key . '}}',
+                htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8'),
+                $html
+            );
+        }
+
+        return $html;
+    }
+
+    private function convertDocxToPdfViaWord(string $inputDocxPath, string $outputPdfPath): bool
+    {
+        if ($this->convertDocxToPdfViaCom($inputDocxPath, $outputPdfPath)) {
+            return true;
+        }
+
+        if ($this->convertDocxToPdfViaPowershell($inputDocxPath, $outputPdfPath)) {
+            return true;
+        }
+
+        return $this->convertDocxToPdfViaGotenberg($inputDocxPath, $outputPdfPath);
+    }
+
+    private function convertDocxToPdfViaCom(string $inputDocxPath, string $outputPdfPath): bool
+    {
+        if (! class_exists('COM')) {
+            return false;
+        }
+
+        $word     = null;
+        $document = null;
+
+        try {
+            $word                  = new \COM('Word.Application');
+            $word->Visible         = false;
+            $word->DisplayAlerts   = 0;
+
+            $document = $word->Documents->Open($inputDocxPath, false, true, false);
+            $document->SaveAs($outputPdfPath, 17);
+            $document->Close(false);
+            $word->Quit();
+
+            return $this->isValidPdfFile($outputPdfPath);
+        } catch (\Throwable $e) {
+            if ($document !== null) {
+                try { $document->Close(false); } catch (\Throwable $ignored) {}
+            }
+            if ($word !== null) {
+                try { $word->Quit(); } catch (\Throwable $ignored) {}
+            }
+
+            return false;
+        }
+    }
+
+    private function convertDocxToPdfViaPowershell(string $inputDocxPath, string $outputPdfPath): bool
+    {
+        $powershell = stripos(PHP_OS_FAMILY, 'Windows') !== false ? 'powershell.exe' : 'pwsh';
+        $input      = str_replace("'", "''", $inputDocxPath);
+        $output     = str_replace("'", "''", $outputPdfPath);
+
+        $script  = "\$ErrorActionPreference='Stop';"
+            . "\$word=New-Object -ComObject Word.Application;"
+            . "\$word.Visible=\$false;"
+            . "\$word.DisplayAlerts=0;"
+            . "\$doc=\$null;"
+            . "try{\$doc=\$word.Documents.Open('" . $input . "');\$doc.SaveAs('" . $output . "',17);}"
+            . "finally{if(\$doc -ne \$null){\$doc.Close([ref]0)};\$word.Quit();}";
+
+        $command = $powershell . ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' . escapeshellarg($script);
+        @exec($command, $unusedOutput, $exitCode);
+
+        return $exitCode === 0 && $this->isValidPdfFile($outputPdfPath);
+    }
+
+    private function convertDocxToPdfViaGotenberg(string $inputDocxPath, string $outputPdfPath): bool
+    {
+        if (! function_exists('curl_init')) {
+            return false;
+        }
+
+        $baseUrl = trim((string) env('gotenberg.url', 'http://192.168.1.3:3000'));
+        if ($baseUrl === '') {
+            return false;
+        }
+
+        $timeout = (int) env('gotenberg.timeout', 30);
+        if ($timeout < 1) {
+            $timeout = 30;
+        }
+
+        $endpoint = rtrim($baseUrl, '/') . '/forms/libreoffice/convert';
+        $file     = new \CURLFile(
+            $inputDocxPath,
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            basename($inputDocxPath)
+        );
+
+        $ch = curl_init($endpoint);
+        if ($ch === false) {
+            return false;
+        }
+
+        curl_setopt_array($ch, [
+            CURLOPT_POST            => true,
+            CURLOPT_POSTFIELDS      => [
+                'files'              => $file,
+                'output/filename'    => basename($outputPdfPath),
+            ],
+            CURLOPT_RETURNTRANSFER  => true,
+            CURLOPT_HEADER          => false,
+            CURLOPT_TIMEOUT         => $timeout,
+            CURLOPT_CONNECTTIMEOUT  => min(10, $timeout),
+            CURLOPT_FAILONERROR     => false,
+            CURLOPT_SSL_VERIFYPEER  => false,
+            CURLOPT_SSL_VERIFYHOST  => false,
+            CURLOPT_HTTPHEADER      => ['Accept: application/pdf'],
+        ]);
+
+        $response    = curl_exec($ch);
+        $httpCode    = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $contentType = (string) curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
+        $curlError   = curl_error($ch);
+        curl_close($ch);
+
+        if (! is_string($response) || $response === '' || $httpCode < 200 || $httpCode >= 300) {
+            log_message('error', 'Gotenberg conversion failed: HTTP ' . $httpCode . ' | curl: ' . $curlError);
+            return false;
+        }
+
+        $looksLikePdf = str_starts_with($response, '%PDF') || str_contains(strtolower($contentType), 'application/pdf');
+        if (! $looksLikePdf) {
+            log_message('error', 'Gotenberg response is not PDF. Content-Type: ' . $contentType . ' | first_bytes: ' . substr($response, 0, 50));
+            return false;
+        }
+
+        if (file_put_contents($outputPdfPath, $response) === false) {
+            return false;
+        }
+
+        return $this->isValidPdfFile($outputPdfPath);
+    }
+
+    /**
+     * Validate that a file is actually a valid PDF by checking the %PDF magic bytes header.
+     */
+    private function isValidPdfFile(string $path): bool
+    {
+        if (! is_file($path) || filesize($path) < 10) {
+            return false;
+        }
+
+        $handle = fopen($path, 'rb');
+        if ($handle === false) {
+            return false;
+        }
+
+        $header = (string) fread($handle, 5);
+        fclose($handle);
+
+        return str_starts_with($header, '%PDF');
+    }
+}
